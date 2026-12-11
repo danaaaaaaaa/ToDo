@@ -48,8 +48,23 @@
   .segment input:checked + span { background:var(--card); color:var(--text); font-weight:600; box-shadow:var(--shadow); }
   .segment input:focus-visible + span { outline:2px solid var(--accent); }
 
-  .filters { display:flex; gap:8px; margin:12px 0 16px; }
-  .filters select { flex:1; min-width:0; background:transparent; color:var(--muted); padding:6px 2px; font-weight:600; }
+  /* Hinweis auf aktive Filter */
+  #activeFilter { margin:12px 0 0; }
+  #activeFilter button { width:100%; display:flex; justify-content:space-between; gap:12px; text-align:left;
+          background:transparent; border:1px solid var(--accent); color:var(--accent); font-size:.9rem; }
+  #list, #filterView { margin-top:16px; }
+
+  /* Reiter Filter */
+  .panel { background:var(--card); border-radius:18px; padding:14px 16px; margin-bottom:12px; box-shadow:var(--shadow); }
+  .panel h2 { font-size:1rem; margin:0 0 10px; }
+  .group { flex:1; min-width:0; display:flex; justify-content:space-between; gap:8px; text-align:left; font-weight:500; }
+  .group span:first-child { overflow-wrap:anywhere; }
+  .group span:last-child { flex:none; color:var(--muted); }
+  .group.active { background:var(--accent); color:#fff; }
+  .group.active span { color:#fff; }
+  .tool { width:40px; height:40px; flex:none; padding:0; background:transparent; color:var(--muted); }
+  svg { width:20px; height:20px; vertical-align:middle; fill:none; stroke:currentColor;
+        stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
 
   /* Einträge */
   .card { display:flex; align-items:flex-start; gap:12px; background:var(--card);
@@ -109,7 +124,9 @@
       <h1>Meine Liste</h1>
       <div id="subtitle"></div>
     </div>
-    <button id="btnSettings" class="icon" aria-label="Einstellungen">⚙️</button>
+    <button id="btnSettings" class="icon" aria-label="Einstellungen">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" style="stroke-width:3"/></svg>
+    </button>
   </header>
 
   <div id="reminders"></div>
@@ -118,19 +135,12 @@
     <button data-type="todo">Todos</button>
     <button data-type="note">Notizen</button>
     <button data-type="done">Erledigt</button>
+    <button data-type="filter">Filter</button>
   </nav>
 
-  <div class="filters">
-    <select id="fCategory" aria-label="Kategorie"></select>
-    <select id="fProject" aria-label="Projekt"></select>
-    <select id="fSort" aria-label="Sortierung">
-      <option value="new">Neueste</option>
-      <option value="priority">Priorität</option>
-      <option value="due">Frist</option>
-    </select>
-  </div>
-
+  <div id="activeFilter"></div>
   <div id="list"></div>
+  <div id="filterView" hidden></div>
 </main>
 
 <!-- Schnelleingabe: tippen und mit + speichern -->
@@ -166,7 +176,7 @@
       <label>Projekt <select name="projectId"></select></label>
       <label>Frist <input type="datetime-local" name="due"></label>
       <label>Erinnerung <input type="datetime-local" name="reminder"></label>
-      <div class="row"><button type="button" id="btnCalendar">📅 In Kalender</button></div>
+      <div class="row"><button type="button" id="btnCalendar">In Kalender</button></div>
     </details>
 
     <div class="row">
@@ -180,7 +190,6 @@
 <!-- Dialog: Kategorien, Projekte, Sicherung -->
 <dialog id="settingsDialog">
   <h2>Einstellungen</h2>
-  <div id="groups"></div>
   <h3>Benachrichtigungen</h3>
   <button id="btnNotify">Erlauben</button>
   <h3>Datensicherung</h3>
@@ -394,11 +403,17 @@ class App {
     this.ui = id => document.getElementById(id);
     this.form = this.ui("entryForm");
     this.editId = null;
-    this.type = "todo"; // aktiver Reiter: todo, note oder done
+    this.type = "todo"; // aktiver Reiter: todo, note, done oder filter
+    this.filter = App.noFilter();
     this.reminderService = new ReminderService(this.store, () => this.renderReminders());
     this.bindEvents();
     this.renderAll();
     this.reminderService.check();
+  }
+
+  /** Ausgangszustand: nichts gefiltert, neueste zuerst. */
+  static noFilter() {
+    return { categoryId: "", projectId: "", priority: 0, sort: "new" };
   }
 
   bindEvents() {
@@ -410,9 +425,8 @@ class App {
     this.ui("btnDelete").onclick = () => this.deleteEntry();
     this.ui("btnCalendar").onclick = () => this.toCalendar();
     this.form.onsubmit = () => this.saveEntry();
-    ["fSort", "fCategory", "fProject"].forEach(id => this.ui(id).onchange = () => this.renderList());
 
-    this.ui("btnSettings").onclick = () => { this.renderGroups(); this.ui("settingsDialog").showModal(); };
+    this.ui("btnSettings").onclick = () => this.ui("settingsDialog").showModal();
     this.ui("btnClose").onclick = () => this.ui("settingsDialog").close();
     this.ui("btnNotify").onclick = () => this.reminderService.requestPermission();
     this.ui("btnExport").onclick = () =>
@@ -422,8 +436,6 @@ class App {
   }
 
   renderAll() {
-    this.fillSelect(this.ui("fCategory"), "categories", "Kategorie");
-    this.fillSelect(this.ui("fProject"), "projects", "Projekt");
     this.renderList();
     this.renderReminders();
   }
@@ -441,13 +453,14 @@ class App {
     const input = this.ui("quickInput");
     const title = input.value.trim();
     if (!title) { input.focus(); return; }
-    if (this.type === "done") this.type = "todo";
+    if (this.type !== "note") this.type = "todo";
     // Aktive Filter werden übernommen, damit der Eintrag sichtbar bleibt
     this.store.upsert(new Entry({
       title,
       type: this.type,
-      categoryId: this.ui("fCategory").value,
-      projectId: this.ui("fProject").value
+      categoryId: this.filter.categoryId,
+      projectId: this.filter.projectId,
+      priority: this.filter.priority
     }));
     input.value = "";
     this.renderList();
@@ -455,7 +468,7 @@ class App {
 
   /** Gefilterte und sortierte Einträge des aktiven Reiters. */
   visibleEntries() {
-    const [sort, category, project] = ["fSort", "fCategory", "fProject"].map(id => this.ui(id).value);
+    const { sort, categoryId, projectId, priority } = this.filter;
     const dueValue = entry => entry.due ? new Date(entry.due).getTime() : Number.MAX_SAFE_INTEGER;
     const compare = {
       priority: (a, b) => b.priority - a.priority || dueValue(a) - dueValue(b),
@@ -465,8 +478,9 @@ class App {
 
     return this.store.entries
       .filter(e => this.type === "done" ? e.done : !e.done && e.type === this.type)
-      .filter(e => !category || e.categoryId === category)
-      .filter(e => !project || e.projectId === project)
+      .filter(e => !categoryId || e.categoryId === categoryId)
+      .filter(e => !projectId || e.projectId === projectId)
+      .filter(e => !priority || e.priority === priority)
       .sort(compare);
   }
 
@@ -476,11 +490,17 @@ class App {
     }
     const open = this.store.entries.filter(e => e.type === "todo" && !e.done).length;
     this.ui("subtitle").textContent = open === 1 ? "1 offenes Todo" : `${open} offene Todos`;
+    const isFilterTab = this.type === "filter";
+    this.ui("list").hidden = this.ui("quickForm").hidden = isFilterTab;
+    this.ui("filterView").hidden = !isFilterTab;
+    this.renderActiveFilter();
+    if (isFilterTab) { this.renderFilterView(); return; }
+
     const label = this.type === "note" ? "Neue Notiz …" : "Neues Todo …";
     this.ui("quickInput").placeholder = label;
     this.ui("quickInput").ariaLabel = label;
 
-    const empty = { todo: "✨\nAlles erledigt", note: "📝\nNoch keine Notizen", done: "Noch nichts erledigt" };
+    const empty = { todo: "Keine offenen Todos", note: "Noch keine Notizen", done: "Noch nichts erledigt" };
     const cards = this.visibleEntries().map(entry => this.createCard(entry));
     this.ui("list").replaceChildren(...(cards.length ? cards
       : [el("div", { className: "empty", textContent: empty[this.type] })]));
@@ -502,7 +522,7 @@ class App {
     const chips = el("div", { className: "chips" }, ...[
       chip(["", "Niedrig", "Mittel", "Hoch"][entry.priority], `p${entry.priority}`),
       chip(entry.due && (entry.isOverdue ? "Überfällig: " : "Frist: ") + formatDate(entry.due), entry.isOverdue ? "overdue" : ""),
-      chip(entry.reminder && !entry.acknowledged && "🔔 " + formatDate(entry.reminder)),
+      chip(entry.reminder && !entry.acknowledged && "Erinnerung: " + formatDate(entry.reminder)),
       chip(this.store.groupName("categories", entry.categoryId)),
       chip(this.store.groupName("projects", entry.projectId))
     ].filter(Boolean));
@@ -518,7 +538,7 @@ class App {
   renderReminders() {
     this.ui("reminders").replaceChildren(...this.store.entries.filter(e => e.reminderIsDue).map(entry =>
       el("div", { className: "banner" },
-        el("span", { textContent: "🔔 " + entry.title, onclick: () => this.openEntry(entry) }),
+        el("span", { textContent: "Erinnerung: " + entry.title, onclick: () => this.openEntry(entry) }),
         el("button", {
           textContent: "OK",
           onclick: () => { entry.acknowledged = true; this.store.save(); this.renderList(); this.renderReminders(); }
@@ -577,33 +597,87 @@ class App {
     CalendarExporter.export(this.store.find(this.editId));
   }
 
-  /** Verwaltung von Kategorien und Projekten. */
-  renderGroups() {
-    const sections = [["categories", "Kategorien"], ["projects", "Projekte"]].flatMap(([kind, label]) => {
-      const refresh = () => { this.renderGroups(); this.renderAll(); };
+  /** Zeigt über den Listen an, wonach gerade gefiltert wird. */
+  renderActiveFilter() {
+    const { categoryId, projectId, priority } = this.filter;
+    const names = [
+      this.store.groupName("categories", categoryId),
+      this.store.groupName("projects", projectId),
+      priority && "Priorität " + ["", "niedrig", "mittel", "hoch"][priority]
+    ].filter(Boolean);
 
-      const rows = this.store[kind].map(group => el("div", { className: "row item" },
-        el("span", { textContent: group.name }),
-        el("button", { textContent: "✏️", ariaLabel: "Umbenennen", onclick: () => {
-          const name = prompt("Neuer Name:", group.name)?.trim();
-          if (name) { this.store.renameGroup(kind, group.id, name); refresh(); }
-        } }),
-        el("button", { textContent: "🗑️", ariaLabel: "Löschen", onclick: () => {
-          if (confirm(`"${group.name}" löschen? Die Einträge bleiben erhalten.`)) {
-            this.store.removeGroup(kind, group.id);
-            refresh();
-          }
-        } })));
+    const button = this.type !== "filter" && names.length > 0 && el("button", {
+      onclick: () => { this.filter = { ...App.noFilter(), sort: this.filter.sort }; this.renderList(); }
+    }, el("span", { textContent: names.join(" · ") }), el("span", { textContent: "Aufheben" }));
+    this.ui("activeFilter").replaceChildren(...(button ? [button] : []));
+  }
 
-      const input = el("input", { placeholder: "Neuer Name", ariaLabel: `Neu: ${label}` });
-      const add = el("form", { className: "row item", onsubmit: event => {
-        event.preventDefault();
-        if (input.value.trim()) { this.store.addGroup(kind, input.value.trim()); refresh(); }
-      } }, input, el("button", { textContent: "Hinzufügen" }));
+  /** Inhalt des Reiters Filter: Kategorien, Projekte, Priorität, Sortierung. */
+  renderFilterView() {
+    this.ui("filterView").replaceChildren(
+      this.createGroupPanel("categories", "categoryId", "Kategorien"),
+      this.createGroupPanel("projects", "projectId", "Projekte"),
+      this.createChoicePanel("Priorität", "priority", [[0, "Alle"], [1, "Niedrig"], [2, "Mittel"], [3, "Hoch"]]),
+      this.createChoicePanel("Sortierung", "sort", [["new", "Neueste"], ["priority", "Priorität"], ["due", "Frist"]]));
+  }
 
-      return [el("h3", { textContent: label }), ...rows, add];
+  createChoicePanel(label, key, options) {
+    const buttons = options.map(([value, text]) => el("button", {
+      textContent: text,
+      className: this.filter[key] === value ? "active" : "",
+      onclick: () => { this.filter[key] = value; this.renderList(); }
+    }));
+    return el("section", { className: "panel" },
+      el("h2", { textContent: label }),
+      el("div", { className: "segment" }, ...buttons));
+  }
+
+  /** Liste der Gruppen zum Auswählen, Anlegen, Umbenennen und Löschen. */
+  createGroupPanel(kind, field, label) {
+    const rows = this.store[kind].map(group => {
+      const selected = this.filter[field] === group.id;
+      const count = this.store.entries.filter(e => !e.done && e[field] === group.id).length;
+      const choose = el("button", {
+        className: selected ? "group active" : "group",
+        onclick: () => {
+          this.filter[field] = selected ? "" : group.id;
+          // Nach der Auswahl direkt die gefilterte Liste zeigen
+          if (!selected) this.type = "todo";
+          this.renderList();
+        }
+      }, el("span", { textContent: group.name }), el("span", { textContent: count }));
+
+      const rename = this.createToolButton("Umbenennen", "M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4", () => {
+        const name = prompt("Neuer Name:", group.name)?.trim();
+        if (name) { this.store.renameGroup(kind, group.id, name); this.renderList(); }
+      });
+      const remove = this.createToolButton("Löschen", "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13", () => {
+        if (!confirm(`"${group.name}" löschen? Die Einträge bleiben erhalten.`)) return;
+        this.store.removeGroup(kind, group.id);
+        if (selected) this.filter[field] = "";
+        this.renderList();
+      });
+      return el("div", { className: "row item" }, choose, rename, remove);
     });
-    this.ui("groups").replaceChildren(...sections);
+
+    const input = el("input", { placeholder: "Neuer Name", ariaLabel: `Neu: ${label}` });
+    const add = el("form", { className: "row item", onsubmit: event => {
+      event.preventDefault();
+      if (input.value.trim()) { this.store.addGroup(kind, input.value.trim()); this.renderList(); }
+    } }, input, el("button", { textContent: "Hinzufügen" }));
+
+    return el("section", { className: "panel" }, el("h2", { textContent: label }), ...rows, add);
+  }
+
+  /** Kleiner Symbol-Button mit einer Strichzeichnung. */
+  createToolButton(label, path, onclick) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    const line = document.createElementNS(ns, "path");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    line.setAttribute("d", path);
+    svg.append(line);
+    return el("button", { className: "tool", type: "button", title: label, ariaLabel: label, onclick }, svg);
   }
 
   async importData(input) {
@@ -612,7 +686,7 @@ class App {
     try {
       this.store.apply(JSON.parse(await file.text()));
       this.store.save();
-      this.renderGroups();
+      this.filter = App.noFilter();
       this.renderAll();
     } catch {
       alert("Die Datei ist keine gültige Sicherung.");
