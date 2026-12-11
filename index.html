@@ -755,7 +755,7 @@ class App {
       ...this.createGroupSection("categories", "categoryId", "Kategorien", "Neue Kategorie"),
       ...this.createGroupSection("projects", "projectId", "Projekte", "Neues Projekt"),
       el("div", { className: "row" }, el("button", {
-        textContent: this.editGroups ? "Fertig" : "Bearbeiten",
+        textContent: this.editGroups ? "Fertig" : "Löschen",
         onclick: () => { this.editGroups = !this.editGroups; this.renderDrawer(); }
       })));
   }
@@ -768,14 +768,12 @@ class App {
       const selected = this.filter[field] === group.id;
       const row = el("div", { className: "row item" }, this.createRow(
         group.name, this.openTodos(e => e[field] === group.id), selected, () => this.select(field, group.id)));
-      if (!this.editGroups) return row;
-
-      row.append(
-        this.createToolButton("Umbenennen", "M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4", () => {
+      // Umbenennen ist immer sichtbar, Löschen nur im Bearbeiten-Modus
+      row.append(this.createToolButton("Umbenennen", "M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4", () => {
           const name = prompt("Neuer Name:", group.name)?.trim();
           if (name) { this.store.renameGroup(kind, group.id, name); refresh(); }
-        }),
-        this.createToolButton("Löschen", "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13", () => {
+        }));
+      if (this.editGroups) row.append(this.createToolButton("Löschen", "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13", () => {
           if (!confirm(`"${group.name}" löschen? Die Einträge bleiben erhalten.`)) return;
           this.store.removeGroup(kind, group.id);
           if (selected) this.filter[field] = "";
