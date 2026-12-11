@@ -110,6 +110,9 @@
           bottom:calc(12px + env(safe-area-inset-bottom)); display:flex; gap:8px; padding:8px;
           background:var(--card); border-radius:32px; box-shadow:0 8px 32px rgba(35,38,90,.22); }
   #quickInput { flex:1; min-width:0; background:transparent; }
+  .mic.recording { background:var(--high); color:#fff; animation:pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity:.6; } }
+  #btnDictateText { margin:-4px 0 12px; display:flex; align-items:center; gap:8px; }
   #quickForm button { width:48px; height:48px; flex:none; padding:0; border-radius:50%; font-size:28px; font-weight:300; line-height:1; }
 
   /* Dialoge */
@@ -159,6 +162,7 @@
 <!-- Schnelleingabe: tippen und mit + speichern -->
 <form id="quickForm" autocomplete="off">
   <input id="quickInput" enterkeyhint="done">
+  <button type="button" id="btnDictate" class="mic" aria-label="Einsprechen"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
   <button class="primary" aria-label="Hinzufügen">+</button>
 </form>
 
@@ -174,6 +178,7 @@
     <details id="more">
       <summary>Details (optional)</summary>
       <label>Notiztext <textarea name="text" rows="3"></textarea></label>
+      <button type="button" id="btnDictateText" class="mic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>Text einsprechen</span></button>
       <fieldset><legend>Art</legend>
         <div class="segment">
           <label><input type="radio" name="type" value="todo"><span>Todo</span></label>
@@ -411,6 +416,69 @@ class CalendarExporter {
   }
 }
 
+/* ---------- Spracheingabe ---------- */
+
+/** Wandelt Gesprochenes in Text um und schreibt ihn in ein Eingabefeld. */
+class Dictation {
+  static Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  static HINT = "Alternativ ins Textfeld tippen und das Mikrofon der Tastatur benutzen.";
+
+  constructor() {
+    this.recognition = null;
+    this.button = null;
+  }
+
+  /** Erstes Antippen startet die Aufnahme, das zweite beendet sie. */
+  toggle(field, button, continuous = false) {
+    if (this.recognition) {
+      const sameButton = this.button === button;
+      if (sameButton) { this.recognition.stop(); return; } // letzte Wörter noch übernehmen
+      this.cancel();
+    }
+    if (!Dictation.Recognition) {
+      alert("Dieser Browser unterstützt keine Spracherkennung. " + Dictation.HINT);
+      field.focus();
+      return;
+    }
+
+    const recognition = new Dictation.Recognition();
+    const before = field.value.trim();
+    Object.assign(recognition, { lang: "de-DE", interimResults: true, continuous });
+
+    recognition.onresult = event => {
+      const spoken = Array.from(event.results, result => result[0].transcript.trim()).join(" ");
+      field.value = [before, spoken].filter(Boolean).join(" ");
+    };
+    recognition.onerror = event => {
+      if (event.error === "aborted" || event.error === "no-speech") return;
+      const reason = event.error === "not-allowed"
+        ? "Der Mikrofonzugriff wurde nicht erlaubt."
+        : "Die Spracherkennung ist hier nicht verfügbar.";
+      alert(reason + " " + Dictation.HINT);
+    };
+    recognition.onend = () => this.reset();
+
+    this.recognition = recognition;
+    this.button = button;
+    button.classList.add("recording");
+    try { recognition.start(); }
+    catch { this.reset(); alert("Die Aufnahme konnte nicht gestartet werden. " + Dictation.HINT); }
+  }
+
+  /** Bricht ab, ohne dass noch Text nachgeliefert wird. */
+  cancel() {
+    if (!this.recognition) return;
+    this.recognition.onresult = this.recognition.onerror = this.recognition.onend = null;
+    this.recognition.abort();
+    this.reset();
+  }
+
+  reset() {
+    this.button?.classList.remove("recording");
+    this.recognition = this.button = null;
+  }
+}
+
 /* ---------- Oberfläche ---------- */
 
 class App {
@@ -419,6 +487,7 @@ class App {
     this.ui = id => document.getElementById(id);
     this.form = this.ui("entryForm");
     this.editId = null;
+    this.dictation = new Dictation();
     this.type = "todo"; // aktiver Reiter: todo, note, done oder filter
     this.filter = App.noFilter();
     this.reminderService = new ReminderService(this.store, () => this.renderReminders());
@@ -433,6 +502,11 @@ class App {
   }
 
   bindEvents() {
+    this.ui("btnDictate").onclick = event =>
+      this.dictation.toggle(this.ui("quickInput"), event.currentTarget);
+    this.ui("btnDictateText").onclick = event =>
+      this.dictation.toggle(this.form.elements.text, event.currentTarget, true);
+    this.ui("entryDialog").onclose = () => this.dictation.cancel();
     const drawer = this.ui("drawer");
     this.ui("btnMenu").onclick = () => { this.editGroups = false; this.renderDrawer(); drawer.showModal(); };
     // Tippen neben das Menü schließt es
@@ -441,7 +515,7 @@ class App {
     };
     this.ui("quickForm").onsubmit = event => { event.preventDefault(); this.quickAdd(); };
     for (const tab of this.ui("tabs").children) {
-      tab.onclick = () => { this.type = tab.dataset.type; this.renderList(); };
+      tab.onclick = () => { this.dictation.cancel(); this.type = tab.dataset.type; this.renderList(); };
     }
     this.ui("btnCancel").onclick = () => this.ui("entryDialog").close();
     this.ui("btnDelete").onclick = () => this.deleteEntry();
@@ -475,6 +549,7 @@ class App {
     const input = this.ui("quickInput");
     const title = input.value.trim();
     if (!title) { input.focus(); return; }
+    this.dictation.cancel();
     if (this.type !== "note") this.type = "todo";
     // Aktive Filter werden übernommen, damit der Eintrag sichtbar bleibt
     this.store.upsert(new Entry({
