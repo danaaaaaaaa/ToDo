@@ -72,6 +72,10 @@
   .group span:last-child { flex:none; color:var(--muted); }
   .group.active { background:var(--accent); color:#fff; }
   .group.active span { color:#fff; }
+  #drawer .row.item.sub { margin-left:20px; }
+  #drawer .row.item select { flex:1; min-width:0; }
+  #drawer .row.item .grow { flex:1 1 100%; }
+  #drawer .row.item.project { flex-wrap:wrap; }
   .tool { width:40px; height:40px; flex:none; padding:0; background:transparent; color:var(--muted); }
   svg { width:20px; height:20px; vertical-align:middle; fill:none; stroke:currentColor;
         stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
@@ -168,6 +172,19 @@
 
 <!-- Seitenmenü: Kategorien und Projekte auswählen -->
 <dialog id="drawer" aria-label="Kategorien und Projekte"></dialog>
+
+<!-- Dialog: Projekt umbenennen und einer Kategorie zuweisen -->
+<dialog id="projectDialog">
+  <form id="projectForm" method="dialog">
+    <h2>Projekt</h2>
+    <label>Name <input name="projectName"></label>
+    <label>Kategorie <select name="projectCategory"></select></label>
+    <div class="row">
+      <button class="primary" value="save">Speichern</button>
+      <button value="cancel">Abbrechen</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- Dialog: Eintrag bearbeiten, alle Angaben sind freiwillig -->
 <dialog id="entryDialog">
@@ -302,7 +319,8 @@ class Store {
     }
     this.entries = data.entries.map(item => new Entry(item));
     this.categories = data.categories;
-    this.projects = data.projects;
+    this.projects = data.projects; // jedes Projekt kann eine categoryId haben
+    this.entries.forEach(entry => this.syncCategory(entry));
   }
 
   toJSON() {
@@ -317,7 +335,14 @@ class Store {
     return this.entries.find(entry => entry.id === id);
   }
 
+  /** Gehört das Projekt zu einer Kategorie, übernimmt der Eintrag diese. */
+  syncCategory(entry) {
+    const categoryId = this.projects.find(p => p.id === entry.projectId)?.categoryId;
+    if (categoryId) entry.categoryId = categoryId;
+  }
+
   upsert(entry) {
+    this.syncCategory(entry);
     const index = this.entries.findIndex(item => item.id === entry.id);
     if (index < 0) this.entries.push(entry); else this.entries[index] = entry;
     this.save();
@@ -329,8 +354,18 @@ class Store {
   }
 
   /* Gruppen: kind ist "categories" oder "projects" */
-  addGroup(kind, name) {
-    this[kind].push({ id: newId(), name });
+  addGroup(kind, name, extra = {}) {
+    this[kind].push({ id: newId(), name, ...extra });
+    this.save();
+  }
+
+  /** Ändert Name und Kategorie eines Projekts; dessen Einträge ziehen mit um. */
+  updateProject(id, name, categoryId) {
+    const project = this.projects.find(p => p.id === id);
+    if (project.categoryId !== categoryId) {
+      this.entries.filter(e => e.projectId === id).forEach(e => e.categoryId = categoryId);
+    }
+    Object.assign(project, { name, categoryId });
     this.save();
   }
 
@@ -344,6 +379,8 @@ class Store {
     const field = kind === "categories" ? "categoryId" : "projectId";
     this[kind] = this[kind].filter(group => group.id !== id);
     this.entries.filter(e => e[field] === id).forEach(e => e[field] = "");
+    // Projekte einer gelöschten Kategorie bleiben ohne Zuordnung erhalten
+    this.projects.filter(p => p.categoryId === id).forEach(p => p.categoryId = "");
     this.save();
   }
 
@@ -502,6 +539,12 @@ class App {
   }
 
   bindEvents() {
+    const { categoryId, projectId } = this.form.elements;
+    const projectCategory = () => this.store.projects.find(p => p.id === projectId.value)?.categoryId;
+    projectId.onchange = () => { if (projectCategory()) categoryId.value = projectCategory(); };
+    categoryId.onchange = () => {
+      if (projectCategory() && projectCategory() !== categoryId.value) projectId.value = "";
+    };
     this.ui("btnDictate").onclick = event =>
       this.dictation.toggle(this.ui("quickInput"), event.currentTarget);
     this.ui("btnDictateText").onclick = event =>
@@ -746,49 +789,93 @@ class App {
       el("span", { textContent: name }), el("span", { textContent: count }));
   }
 
-  /** Baut das Seitenmenü neu auf. */
+  /** Baut das Seitenmenü neu auf: Projekte stehen unter ihrer Kategorie. */
   renderDrawer() {
     const { categoryId, projectId } = this.filter;
+    const projectsOf = id => this.store.projects
+      .filter(p => (p.categoryId || "") === id)
+      .map(p => this.createGroupRow("projects", p, Boolean(id)));
+    const unassigned = projectsOf("");
+
     this.ui("drawer").replaceChildren(
       el("h2", { textContent: "Listen" }),
       this.createRow("Alle", this.openTodos(), !categoryId && !projectId, () => this.select()),
-      ...this.createGroupSection("categories", "categoryId", "Kategorien", "Neue Kategorie"),
-      ...this.createGroupSection("projects", "projectId", "Projekte", "Neues Projekt"),
+      el("h3", { textContent: "Kategorien" }),
+      ...this.store.categories.flatMap(c => [this.createGroupRow("categories", c), ...projectsOf(c.id)]),
+      this.createCategoryForm(),
+      ...(unassigned.length ? [el("h3", { textContent: "Ohne Kategorie" }), ...unassigned] : []),
+      el("h3", { textContent: "Neues Projekt" }),
+      this.createProjectForm(),
       el("div", { className: "row" }, el("button", {
         textContent: this.editGroups ? "Fertig" : "Löschen",
         onclick: () => { this.editGroups = !this.editGroups; this.renderDrawer(); }
       })));
   }
 
-  /** Überschrift, Zeilen und Eingabefeld für Kategorien bzw. Projekte. */
-  createGroupSection(kind, field, label, placeholder) {
-    const refresh = () => { this.renderList(); this.renderDrawer(); };
+  refreshGroups() {
+    this.renderList();
+    this.renderDrawer();
+  }
 
-    const rows = this.store[kind].map(group => {
-      const selected = this.filter[field] === group.id;
-      const row = el("div", { className: "row item" }, this.createRow(
-        group.name, this.openTodos(e => e[field] === group.id), selected, () => this.select(field, group.id)));
-      // Umbenennen ist immer sichtbar, Löschen nur im Bearbeiten-Modus
-      row.append(this.createToolButton("Umbenennen", "M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4", () => {
-          const name = prompt("Neuer Name:", group.name)?.trim();
-          if (name) { this.store.renameGroup(kind, group.id, name); refresh(); }
-        }));
-      if (this.editGroups) row.append(this.createToolButton("Löschen", "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13", () => {
-          if (!confirm(`"${group.name}" löschen? Die Einträge bleiben erhalten.`)) return;
-          this.store.removeGroup(kind, group.id);
-          if (selected) this.filter[field] = "";
-          refresh();
-        }));
-      return row;
-    });
+  /** Zeile einer Kategorie oder eines Projekts mit Bearbeiten und Löschen. */
+  createGroupRow(kind, group, indented = false) {
+    const field = kind === "categories" ? "categoryId" : "projectId";
+    const selected = this.filter[field] === group.id;
+    const row = el("div", { className: indented ? "row item sub" : "row item" }, this.createRow(
+      group.name, this.openTodos(e => e[field] === group.id), selected, () => this.select(field, group.id)));
 
-    const input = el("input", { placeholder, ariaLabel: placeholder, enterKeyHint: "done" });
-    const add = el("form", { className: "row item", onsubmit: event => {
+    // Bearbeiten ist immer sichtbar, Löschen nur im Lösch-Modus
+    row.append(this.createToolButton("Bearbeiten", "M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4", () => {
+      if (kind === "projects") { this.editProject(group); return; }
+      const name = prompt("Neuer Name:", group.name)?.trim();
+      if (name) { this.store.renameGroup(kind, group.id, name); this.refreshGroups(); }
+    }));
+    if (this.editGroups) row.append(this.createToolButton("Löschen", "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13", () => {
+      if (!confirm(`"${group.name}" löschen? Die Einträge bleiben erhalten.`)) return;
+      this.store.removeGroup(kind, group.id);
+      if (selected) this.filter[field] = "";
+      this.refreshGroups();
+    }));
+    return row;
+  }
+
+  createCategoryForm() {
+    const input = el("input", { placeholder: "Neue Kategorie", ariaLabel: "Neue Kategorie", enterKeyHint: "done" });
+    return el("form", { className: "row item", onsubmit: event => {
       event.preventDefault();
-      if (input.value.trim()) { this.store.addGroup(kind, input.value.trim()); refresh(); }
-    } }, input, el("button", { textContent: "+", ariaLabel: "Hinzufügen" }));
+      if (input.value.trim()) { this.store.addGroup("categories", input.value.trim()); this.refreshGroups(); }
+    } }, input, el("button", { textContent: "+", ariaLabel: "Kategorie hinzufügen" }));
+  }
 
-    return [el("h3", { textContent: label }), ...rows, add];
+  /** Neues Projekt mit Namen und Kategorie. */
+  createProjectForm() {
+    const input = el("input", { className: "grow", placeholder: "Name des Projekts",
+      ariaLabel: "Neues Projekt", enterKeyHint: "done" });
+    const select = el("select", { ariaLabel: "Kategorie des Projekts" });
+    this.fillSelect(select, "categories", "Ohne Kategorie");
+    select.value = this.filter.categoryId; // ausgewählte Kategorie vorschlagen
+    return el("form", { className: "row item project", onsubmit: event => {
+      event.preventDefault();
+      if (!input.value.trim()) return;
+      this.store.addGroup("projects", input.value.trim(), { categoryId: select.value });
+      this.refreshGroups();
+    } }, input, select, el("button", { textContent: "+", ariaLabel: "Projekt hinzufügen" }));
+  }
+
+  /** Öffnet den Dialog zum Umbenennen und Zuweisen eines Projekts. */
+  editProject(project) {
+    const dialog = this.ui("projectDialog");
+    const { projectName, projectCategory } = this.ui("projectForm").elements;
+    this.fillSelect(projectCategory, "categories", "Ohne Kategorie");
+    projectName.value = project.name;
+    projectCategory.value = project.categoryId || "";
+    dialog.returnValue = "";
+    dialog.onclose = () => {
+      if (dialog.returnValue !== "save") return;
+      this.store.updateProject(project.id, projectName.value.trim() || project.name, projectCategory.value);
+      this.refreshGroups();
+    };
+    dialog.showModal();
   }
 
   /** Kleiner Symbol-Button mit einer Strichzeichnung. */
