@@ -1,0 +1,9 @@
+{
+  "name": "Notizen & Todos",
+  "short_name": "Notizen",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#2563eb",
+  "theme_color": "#2563eb",
+  "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png" }]
+}

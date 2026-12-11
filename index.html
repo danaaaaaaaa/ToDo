@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#2563eb">
+<title>Notizen &amp; Todos</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+  :root { --bg:#f4f5f7; --card:#fff; --text:#1c1e21; --muted:#6b7280; --line:#d9dce1;
+          --accent:#2563eb; --high:#dc2626; --mid:#d97706; --low:#16a34a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111214; --card:#1c1d21; --text:#eceef1; --muted:#9ca3af; --line:#33353b; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.4 system-ui, sans-serif; }
+  main { max-width:700px; margin:0 auto; padding:16px 16px 60px; }
+  header { display:flex; align-items:center; gap:8px; }
+  h1 { font-size:1.35rem; margin:0; flex:1; }
+  h2 { font-size:1.1rem; margin:0 0 12px; }
+  h3 { font-size:1rem; margin:18px 0 6px; }
+  /* font-size 16px verhindert das automatische Zoomen auf dem iPhone */
+  input, select, textarea, button { font:inherit; font-size:16px; color:var(--text);
+    background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  button { cursor:pointer; }
+  .primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .danger { color:var(--high); }
+  .filters { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:14px 0; }
+  .card { display:flex; gap:10px; background:var(--card); border:1px solid var(--line);
+          border-left:5px solid var(--low); border-radius:10px; padding:10px 12px; margin-bottom:8px; }
+  .card.p3 { border-left-color:var(--high); }
+  .card.p2 { border-left-color:var(--mid); }
+  .card input[type=checkbox] { width:22px; height:22px; margin-top:2px; flex:none; }
+  .body { flex:1; min-width:0; cursor:pointer; overflow-wrap:anywhere; }
+  .done .title { text-decoration:line-through; color:var(--muted); }
+  .preview { color:var(--muted); font-size:.9rem; white-space:pre-line;
+             display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+  .meta { color:var(--muted); font-size:.8rem; margin-top:4px; }
+  .overdue { color:var(--high); font-weight:600; }
+  .banner { background:var(--card); border:2px solid var(--accent); border-radius:10px;
+            padding:10px 12px; margin-top:12px; display:flex; gap:8px; align-items:center; }
+  .banner span { flex:1; }
+  .empty { text-align:center; color:var(--muted); padding:40px 0; }
+  dialog { width:min(520px, calc(100% - 24px)); max-height:90vh; background:var(--bg);
+           color:var(--text); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  dialog::backdrop { background:rgba(0,0,0,.5); }
+  label { display:block; font-size:.85rem; color:var(--muted); margin-bottom:8px; }
+  label > * { display:block; width:100%; margin-top:3px; color:var(--text); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+  .row.item { margin-top:4px; align-items:center; }
+  .item span { flex:1; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Notizen &amp; Todos</h1>
+    <button id="btnSettings" aria-label="Einstellungen">⚙️</button>
+    <button id="btnNew" class="primary">+ Neu</button>
+  </header>
+
+  <div id="reminders"></div>
+
+  <div class="filters">
+    <select id="fType">
+      <option value="all">Alles</option>
+      <option value="todo">Todos</option>
+      <option value="note">Notizen</option>
+      <option value="done">Erledigt</option>
+    </select>
+    <select id="fSort">
+      <option value="priority">Nach Priorität</option>
+      <option value="due">Nach Frist</option>
+      <option value="new">Neueste zuerst</option>
+    </select>
+    <select id="fCategory"></select>
+    <select id="fProject"></select>
+  </div>
+
+  <div id="list"></div>
+</main>
+
+<!-- Dialog: Eintrag anlegen / bearbeiten -->
+<dialog id="entryDialog">
+  <form id="entryForm" method="dialog">
+    <h2 id="entryHeading">Neuer Eintrag</h2>
+    <label>Art
+      <select name="type"><option value="todo">Todo</option><option value="note">Notiz</option></select>
+    </label>
+    <label>Titel <input name="title" required></label>
+    <label>Text <textarea name="text" rows="4"></textarea></label>
+    <label>Priorität
+      <select name="priority">
+        <option value="3">Hoch</option><option value="2">Mittel</option><option value="1">Niedrig</option>
+      </select>
+    </label>
+    <label>Kategorie <select name="categoryId"></select></label>
+    <label>Projekt <select name="projectId"></select></label>
+    <label>Frist <input type="datetime-local" name="due"></label>
+    <label>Erinnerung <input type="datetime-local" name="reminder"></label>
+    <div class="row">
+      <button class="primary" value="save">Speichern</button>
+      <button type="button" id="btnCancel">Abbrechen</button>
+      <button type="button" id="btnCalendar">📅 In Kalender</button>
+      <button type="button" id="btnDelete" class="danger">Löschen</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Dialog: Kategorien, Projekte, Sicherung -->
+<dialog id="settingsDialog">
+  <h2>Einstellungen</h2>
+  <div id="groups"></div>
+  <h3>Benachrichtigungen</h3>
+  <button id="btnNotify">Erlauben</button>
+  <h3>Datensicherung</h3>
+  <div class="row">
+    <button id="btnExport">Exportieren</button>
+    <button id="btnImport">Importieren</button>
+    <input type="file" id="importFile" accept=".json" hidden>
+  </div>
+  <div class="row"><button id="btnClose" class="primary">Fertig</button></div>
+</dialog>
+
+<script>
+"use strict";
+
+/* ---------- Hilfsfunktionen ---------- */
+
+/** Erzeugt ein HTML-Element. Texte werden sicher als Text (nicht als HTML) eingefügt. */
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter(Boolean));
+  return node;
+}
+
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+const formatDate = value =>
+  new Date(value).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" });
+
+/** Öffnet das Teilen-Menü (iPhone) oder lädt die Datei herunter. */
+async function shareOrDownload(name, content, mime) {
+  const file = new File([content], name, { type: mime });
+  if (matchMedia("(pointer: coarse)").matches && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; }
+    catch (error) { if (error.name === "AbortError") return; }
+  }
+  const url = URL.createObjectURL(file);
+  el("a", { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* ---------- Datenmodell ---------- */
+
+/** Ein einzelnes Todo oder eine Notiz. */
+class Entry {
+  constructor(data = {}) {
+    Object.assign(this, {
+      id: newId(), type: "todo", title: "", text: "", priority: 2,
+      categoryId: "", projectId: "", due: "", reminder: "",
+      done: false, notified: false, acknowledged: false, created: Date.now()
+    }, data);
+  }
+
+  get isOverdue() {
+    return !this.done && this.due !== "" && new Date(this.due) < new Date();
+  }
+
+  /** Erinnerungszeitpunkt erreicht und noch nicht bestätigt? */
+  get reminderIsDue() {
+    return !this.done && !this.acknowledged && this.reminder !== "" && new Date(this.reminder) <= new Date();
+  }
+}
+
+/** Verwaltet alle Daten und speichert sie im Browser (localStorage). */
+class Store {
+  static KEY = "notizenTodos.v1";
+
+  constructor() {
+    this.entries = [];
+    this.categories = [{ id: newId(), name: "Privat" }, { id: newId(), name: "Arbeit" }];
+    this.projects = [];
+    this.load();
+  }
+
+  load() {
+    const raw = localStorage.getItem(Store.KEY);
+    if (!raw) { this.save(); return; }
+    try {
+      this.apply(JSON.parse(raw));
+    } catch {
+      localStorage.setItem(Store.KEY + ".defekt", raw); // nichts verlieren
+      alert("Die gespeicherten Daten konnten nicht gelesen werden.");
+    }
+  }
+
+  /** Übernimmt geladene oder importierte Daten. */
+  apply(data) {
+    if (![data.entries, data.categories, data.projects].every(Array.isArray)) {
+      throw new Error("Ungültiges Format");
+    }
+    this.entries = data.entries.map(item => new Entry(item));
+    this.categories = data.categories;
+    this.projects = data.projects;
+  }
+
+  toJSON() {
+    return { entries: this.entries, categories: this.categories, projects: this.projects };
+  }
+
+  save() {
+    localStorage.setItem(Store.KEY, JSON.stringify(this));
+  }
+
+  find(id) {
+    return this.entries.find(entry => entry.id === id);
+  }
+
+  upsert(entry) {
+    const index = this.entries.findIndex(item => item.id === entry.id);
+    if (index < 0) this.entries.push(entry); else this.entries[index] = entry;
+    this.save();
+  }
+
+  remove(id) {
+    this.entries = this.entries.filter(entry => entry.id !== id);
+    this.save();
+  }
+
+  /* Gruppen: kind ist "categories" oder "projects" */
+  addGroup(kind, name) {
+    this[kind].push({ id: newId(), name });
+    this.save();
+  }
+
+  renameGroup(kind, id, name) {
+    this[kind].find(group => group.id === id).name = name;
+    this.save();
+  }
+
+  /** Löscht die Gruppe. Die Einträge bleiben erhalten. */
+  removeGroup(kind, id) {
+    const field = kind === "categories" ? "categoryId" : "projectId";
+    this[kind] = this[kind].filter(group => group.id !== id);
+    this.entries.filter(e => e[field] === id).forEach(e => e[field] = "");
+    this.save();
+  }
+
+  groupName(kind, id) {
+    return this[kind].find(group => group.id === id)?.name ?? "";
+  }
+}
+
+/* ---------- Erinnerungen und Kalender ---------- */
+
+/** Prüft regelmäßig auf fällige Erinnerungen (nur solange die App läuft). */
+class ReminderService {
+  constructor(store, onChange) {
+    this.store = store;
+    this.onChange = onChange;
+    setInterval(() => this.check(), 20000);
+    document.addEventListener("visibilitychange", () => this.check());
+  }
+
+  async requestPermission() {
+    if (!("Notification" in window)) {
+      alert("Hier nicht verfügbar. Auf dem iPhone die App zuerst zum Home-Bildschirm hinzufügen.");
+      return;
+    }
+    const result = await Notification.requestPermission();
+    alert(result === "granted" ? "Benachrichtigungen sind aktiv." : "Benachrichtigungen wurden nicht erlaubt.");
+    this.check();
+  }
+
+  async check() {
+    if ("Notification" in window && Notification.permission === "granted" && navigator.serviceWorker) {
+      const registration = await navigator.serviceWorker.ready;
+      for (const entry of this.store.entries.filter(e => e.reminderIsDue && !e.notified)) {
+        entry.notified = true;
+        this.store.save();
+        registration.showNotification("Erinnerung", { body: entry.title, tag: entry.id });
+      }
+    }
+    this.onChange();
+  }
+}
+
+/** Erstellt eine Kalenderdatei (.ics), damit auch bei geschlossener App erinnert wird. */
+class CalendarExporter {
+  static stamp(date) {
+    return new Date(date).toISOString().replace(/[-:]|\.\d{3}/g, "");
+  }
+
+  static escape(text) {
+    return text.replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/([,;])/g, "\\$1");
+  }
+
+  static export(entry) {
+    const start = entry.due || entry.reminder;
+    const alarm = entry.reminder || entry.due;
+    const lines = [
+      "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//NotizenTodos//DE",
+      "BEGIN:VEVENT",
+      `UID:${entry.id}@notizen-todos`,
+      `DTSTAMP:${this.stamp(Date.now())}`,
+      `DTSTART:${this.stamp(start)}`,
+      "DURATION:PT15M",
+      `SUMMARY:${this.escape(entry.title)}`,
+      `DESCRIPTION:${this.escape(entry.text)}`,
+      "BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${this.escape(entry.title)}`,
+      `TRIGGER;VALUE=DATE-TIME:${this.stamp(alarm)}`,
+      "END:VALARM", "END:VEVENT", "END:VCALENDAR"
+    ];
+    shareOrDownload("erinnerung.ics", lines.join("\r\n"), "text/calendar");
+  }
+}
+
+/* ---------- Oberfläche ---------- */
+
+class App {
+  constructor() {
+    this.store = new Store();
+    this.ui = id => document.getElementById(id);
+    this.form = this.ui("entryForm");
+    this.editId = null;
+    this.reminderService = new ReminderService(this.store, () => this.renderReminders());
+    this.bindEvents();
+    this.renderAll();
+    this.reminderService.check();
+  }
+
+  bindEvents() {
+    this.ui("btnNew").onclick = () => this.openEntry();
+    this.ui("btnCancel").onclick = () => this.ui("entryDialog").close();
+    this.ui("btnDelete").onclick = () => this.deleteEntry();
+    this.ui("btnCalendar").onclick = () => this.toCalendar();
+    this.form.onsubmit = () => this.saveEntry();
+    ["fType", "fSort", "fCategory", "fProject"].forEach(id => this.ui(id).onchange = () => this.renderList());
+
+    this.ui("btnSettings").onclick = () => { this.renderGroups(); this.ui("settingsDialog").showModal(); };
+    this.ui("btnClose").onclick = () => this.ui("settingsDialog").close();
+    this.ui("btnNotify").onclick = () => this.reminderService.requestPermission();
+    this.ui("btnExport").onclick = () =>
+      shareOrDownload("notizen-sicherung.json", JSON.stringify(this.store), "application/json");
+    this.ui("btnImport").onclick = () => this.ui("importFile").click();
+    this.ui("importFile").onchange = event => this.importData(event.target);
+  }
+
+  renderAll() {
+    this.fillSelect(this.ui("fCategory"), "categories", "Alle Kategorien");
+    this.fillSelect(this.ui("fProject"), "projects", "Alle Projekte");
+    this.renderList();
+    this.renderReminders();
+  }
+
+  /** Füllt ein Auswahlfeld mit Kategorien oder Projekten und behält die Auswahl. */
+  fillSelect(select, kind, emptyLabel) {
+    const current = select.value;
+    select.replaceChildren(new Option(emptyLabel, ""),
+      ...this.store[kind].map(group => new Option(group.name, group.id)));
+    select.value = this.store[kind].some(g => g.id === current) ? current : "";
+  }
+
+  /** Gefilterte und sortierte Einträge. Erledigte erscheinen nur unter "Erledigt". */
+  visibleEntries() {
+    const [type, sort, category, project] =
+      ["fType", "fSort", "fCategory", "fProject"].map(id => this.ui(id).value);
+    const dueValue = entry => entry.due ? new Date(entry.due).getTime() : Number.MAX_SAFE_INTEGER;
+    const compare = {
+      priority: (a, b) => b.priority - a.priority || dueValue(a) - dueValue(b),
+      due: (a, b) => dueValue(a) - dueValue(b) || b.priority - a.priority,
+      new: (a, b) => b.created - a.created
+    }[sort];
+
+    return this.store.entries
+      .filter(e => type === "done" ? e.done : !e.done && (type === "all" || e.type === type))
+      .filter(e => !category || e.categoryId === category)
+      .filter(e => !project || e.projectId === project)
+      .sort(compare);
+  }
+
+  renderList() {
+    const cards = this.visibleEntries().map(entry => this.createCard(entry));
+    this.ui("list").replaceChildren(...(cards.length ? cards : [el("div", { className: "empty", textContent: "Keine Einträge" })]));
+  }
+
+  createCard(entry) {
+    const checkbox = entry.type === "todo" && el("input", {
+      type: "checkbox", checked: entry.done, ariaLabel: "Erledigt",
+      onchange: () => {
+        entry.done = checkbox.checked;
+        this.store.save();
+        this.renderList();
+        this.renderReminders();
+      }
+    });
+
+    const meta = el("div", { className: "meta" });
+    const info = [
+      entry.type === "note" ? "📝 Notiz" : "",
+      this.store.groupName("categories", entry.categoryId),
+      this.store.groupName("projects", entry.projectId),
+      entry.reminder && !entry.acknowledged ? "🔔 " + formatDate(entry.reminder) : ""
+    ].filter(Boolean).join(" · ");
+    meta.append(info);
+    if (entry.due) {
+      meta.append(el("div", {
+        className: entry.isOverdue ? "overdue" : "",
+        textContent: (entry.isOverdue ? "Überfällig: " : "Frist: ") + formatDate(entry.due)
+      }));
+    }
+
+    const body = el("div", { className: "body", onclick: () => this.openEntry(entry) },
+      el("div", { className: "title", textContent: entry.title }),
+      entry.text && el("div", { className: "preview", textContent: entry.text }),
+      meta);
+
+    return el("div", { className: `card p${entry.priority}${entry.done ? " done" : ""}` }, checkbox, body);
+  }
+
+  renderReminders() {
+    this.ui("reminders").replaceChildren(...this.store.entries.filter(e => e.reminderIsDue).map(entry =>
+      el("div", { className: "banner" },
+        el("span", { textContent: "🔔 " + entry.title, onclick: () => this.openEntry(entry) }),
+        el("button", {
+          textContent: "OK",
+          onclick: () => { entry.acknowledged = true; this.store.save(); this.renderList(); this.renderReminders(); }
+        }))));
+  }
+
+  openEntry(entry) {
+    this.editId = entry?.id ?? null;
+    const data = entry ?? new Entry({
+      categoryId: this.ui("fCategory").value,
+      projectId: this.ui("fProject").value,
+      type: this.ui("fType").value === "note" ? "note" : "todo"
+    });
+
+    this.fillSelect(this.form.elements.categoryId, "categories", "– keine –");
+    this.fillSelect(this.form.elements.projectId, "projects", "– keines –");
+    for (const name of ["type", "title", "text", "priority", "categoryId", "projectId", "due", "reminder"]) {
+      this.form.elements[name].value = data[name];
+    }
+    this.ui("entryHeading").textContent = entry ? "Eintrag bearbeiten" : "Neuer Eintrag";
+    this.ui("btnDelete").hidden = !entry;
+    this.ui("entryDialog").showModal();
+  }
+
+  /** Liest das Formular aus und baut daraus einen Eintrag. */
+  readForm() {
+    const values = Object.fromEntries(new FormData(this.form));
+    const old = this.store.find(this.editId);
+    const entry = new Entry({ ...old, ...values, priority: Number(values.priority) });
+    entry.title = entry.title.trim() || "Ohne Titel";
+    if (entry.type === "note") entry.done = false;
+    if (old?.reminder !== entry.reminder) entry.notified = entry.acknowledged = false;
+    return entry;
+  }
+
+  saveEntry() {
+    const entry = this.readForm();
+    this.store.upsert(entry);
+    this.editId = entry.id;
+    this.renderList();
+    this.reminderService.check();
+  }
+
+  deleteEntry() {
+    if (!confirm("Eintrag wirklich löschen?")) return;
+    this.store.remove(this.editId);
+    this.ui("entryDialog").close();
+    this.renderList();
+    this.renderReminders();
+  }
+
+  /** Speichert den Eintrag und übergibt ihn an den Kalender. */
+  toCalendar() {
+    if (!this.form.reportValidity()) return;
+    const { due, reminder } = this.form.elements;
+    if (!due.value && !reminder.value) {
+      alert("Bitte zuerst eine Frist oder Erinnerung eintragen.");
+      return;
+    }
+    this.saveEntry();
+    this.ui("btnDelete").hidden = false;
+    CalendarExporter.export(this.store.find(this.editId));
+  }
+
+  /** Verwaltung von Kategorien und Projekten. */
+  renderGroups() {
+    const sections = [["categories", "Kategorien"], ["projects", "Projekte"]].flatMap(([kind, label]) => {
+      const refresh = () => { this.renderGroups(); this.renderAll(); };
+
+      const rows = this.store[kind].map(group => el("div", { className: "row item" },
+        el("span", { textContent: group.name }),
+        el("button", { textContent: "✏️", ariaLabel: "Umbenennen", onclick: () => {
+          const name = prompt("Neuer Name:", group.name)?.trim();
+          if (name) { this.store.renameGroup(kind, group.id, name); refresh(); }
+        } }),
+        el("button", { textContent: "🗑️", ariaLabel: "Löschen", onclick: () => {
+          if (confirm(`"${group.name}" löschen? Die Einträge bleiben erhalten.`)) {
+            this.store.removeGroup(kind, group.id);
+            refresh();
+          }
+        } })));
+
+      const input = el("input", { placeholder: "Neuer Name", ariaLabel: `Neu: ${label}` });
+      const add = el("form", { className: "row item", onsubmit: event => {
+        event.preventDefault();
+        if (input.value.trim()) { this.store.addGroup(kind, input.value.trim()); refresh(); }
+      } }, input, el("button", { textContent: "Hinzufügen" }));
+
+      return [el("h3", { textContent: label }), ...rows, add];
+    });
+    this.ui("groups").replaceChildren(...sections);
+  }
+
+  async importData(input) {
+    const file = input.files[0];
+    if (!file || !confirm("Alle aktuellen Daten durch die Sicherung ersetzen?")) { input.value = ""; return; }
+    try {
+      this.store.apply(JSON.parse(await file.text()));
+      this.store.save();
+      this.renderGroups();
+      this.renderAll();
+    } catch {
+      alert("Die Datei ist keine gültige Sicherung.");
+    }
+    input.value = "";
+  }
+}
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+new App();
+</script>
+</body>
+</html>
