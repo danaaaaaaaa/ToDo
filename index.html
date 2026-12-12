@@ -48,6 +48,24 @@
   .segment input:checked + span { background:var(--card); color:var(--text); font-weight:600; box-shadow:var(--shadow); }
   .segment input:focus-visible + span { outline:2px solid var(--accent); }
 
+  /* Reiter Schulden */
+  #tabs button { padding:8px 2px; font-size:.85rem; }
+  #debtView { margin-top:16px; }
+  #debtView > .primary { width:100%; margin-bottom:12px; }
+  .sums { display:flex; gap:12px; }
+  .sums > div { flex:1; }
+  .sums small { display:block; color:var(--muted); font-size:.8rem; }
+  .sums strong { font-size:1.15rem; }
+  .in { color:var(--low); }
+  .out { color:var(--high); }
+  .person { display:flex; justify-content:space-between; gap:8px; margin:20px 4px 8px; font-weight:600; }
+  .card.owed input[type=checkbox] { border-color:var(--low); }
+  .card.owe input[type=checkbox] { border-color:var(--high); }
+  .amount { font-weight:600; white-space:nowrap; padding-left:8px; }
+  #debtView details { margin-top:20px; }
+  #debtView details .card { opacity:.6; }
+  .muted { color:var(--muted); }
+
   /* Hinweis auf aktive Filter */
   #activeFilter { margin:12px 0 0; }
   #activeFilter button { width:100%; display:flex; justify-content:space-between; gap:12px; text-align:left;
@@ -156,11 +174,16 @@
     <button data-type="note">Notizen</button>
     <button data-type="done">Erledigt</button>
     <button data-type="filter">Filter</button>
+    <button data-type="debts">Schulden</button>
   </nav>
 
   <div id="activeFilter"></div>
   <div id="list"></div>
   <div id="filterView" hidden></div>
+  <div id="debtView" hidden>
+    <button id="btnNewDebt" class="primary">Neue Schuld</button>
+    <div id="debtContent"></div>
+  </div>
 </main>
 
 <!-- Schnelleingabe: tippen und mit + speichern -->
@@ -172,6 +195,28 @@
 
 <!-- Seitenmenü: Kategorien und Projekte auswählen -->
 <dialog id="drawer" aria-label="Kategorien und Projekte"></dialog>
+
+<!-- Dialog: Schuld anlegen oder bearbeiten -->
+<dialog id="debtDialog">
+  <form id="debtForm" method="dialog">
+    <h2 id="debtHeading">Schuld</h2>
+    <fieldset><legend>Richtung</legend>
+      <div class="segment">
+        <label><input type="radio" name="direction" value="owedToMe"><span>Schuldet mir</span></label>
+        <label><input type="radio" name="direction" value="iOwe"><span>Ich schulde</span></label>
+      </div>
+    </fieldset>
+    <label>Person <input name="person" list="personList" required autocomplete="off"></label>
+    <datalist id="personList"></datalist>
+    <label>Betrag in Euro <input name="amount" type="number" inputmode="decimal" min="0.01" step="0.01" required></label>
+    <label>Grund <input name="reason" placeholder="optional"></label>
+    <div class="row">
+      <button class="primary">Speichern</button>
+      <button type="button" id="btnDebtCancel">Abbrechen</button>
+      <button type="button" id="btnDebtDelete" class="danger">Löschen</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- Dialog: Projekt umbenennen und einer Kategorie zuweisen -->
 <dialog id="projectDialog">
@@ -253,6 +298,9 @@ function el(tag, props = {}, ...children) {
 
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
+const formatEuro = cents =>
+  (cents / 100).toLocaleString("de-DE", { style: "currency", currency: "EUR" });
+
 const formatDate = value =>
   new Date(value).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" });
 
@@ -290,6 +338,26 @@ class Entry {
   }
 }
 
+/** Eine Schuld gegenüber einer Person (oder eine Forderung an sie). */
+class Debt {
+  constructor(data = {}) {
+    Object.assign(this, {
+      id: newId(), person: "", amount: 0, reason: "", settled: false, created: Date.now(),
+      direction: "owedToMe" // "owedToMe": die Person schuldet mir, "iOwe": ich schulde ihr
+    }, data);
+  }
+
+  /** Betrag in Cent, damit beim Addieren keine Rundungsfehler entstehen. */
+  get cents() {
+    return Math.round(this.amount * 100);
+  }
+
+  /** Aus meiner Sicht: positiv = ich bekomme Geld, negativ = ich muss zahlen. */
+  get signedCents() {
+    return this.direction === "owedToMe" ? this.cents : -this.cents;
+  }
+}
+
 /** Verwaltet alle Daten und speichert sie im Browser (localStorage). */
 class Store {
   static KEY = "notizenTodos.v1";
@@ -298,6 +366,7 @@ class Store {
     this.entries = [];
     this.categories = [{ id: newId(), name: "Privat" }, { id: newId(), name: "Arbeit" }];
     this.projects = [];
+    this.debts = [];
     this.load();
   }
 
@@ -321,10 +390,23 @@ class Store {
     this.categories = data.categories;
     this.projects = data.projects; // jedes Projekt kann eine categoryId haben
     this.entries.forEach(entry => this.syncCategory(entry));
+    // ältere Sicherungen enthalten noch keine Schulden
+    this.debts = (Array.isArray(data.debts) ? data.debts : []).map(item => new Debt(item));
   }
 
   toJSON() {
-    return { entries: this.entries, categories: this.categories, projects: this.projects };
+    return { entries: this.entries, categories: this.categories, projects: this.projects, debts: this.debts };
+  }
+
+  upsertDebt(debt) {
+    const index = this.debts.findIndex(item => item.id === debt.id);
+    if (index < 0) this.debts.push(debt); else this.debts[index] = debt;
+    this.save();
+  }
+
+  removeDebt(id) {
+    this.debts = this.debts.filter(debt => debt.id !== id);
+    this.save();
   }
 
   save() {
@@ -525,6 +607,8 @@ class App {
     this.form = this.ui("entryForm");
     this.editId = null;
     this.dictation = new Dictation();
+    this.debtForm = this.ui("debtForm");
+    this.editDebtId = null;
     this.type = "todo"; // aktiver Reiter: todo, note, done oder filter
     this.filter = App.noFilter();
     this.reminderService = new ReminderService(this.store, () => this.renderReminders());
@@ -539,6 +623,10 @@ class App {
   }
 
   bindEvents() {
+    this.ui("btnNewDebt").onclick = () => this.openDebt();
+    this.ui("btnDebtCancel").onclick = () => this.ui("debtDialog").close();
+    this.ui("btnDebtDelete").onclick = () => this.deleteDebt();
+    this.debtForm.onsubmit = () => this.saveDebt();
     const { categoryId, projectId } = this.form.elements;
     const projectCategory = () => this.store.projects.find(p => p.id === projectId.value)?.categoryId;
     projectId.onchange = () => { if (projectCategory()) categoryId.value = projectCategory(); };
@@ -639,9 +727,12 @@ class App {
     const open = this.openTodos(e => (!categoryId || e.categoryId === categoryId) && (!projectId || e.projectId === projectId));
     this.ui("subtitle").textContent = open === 1 ? "1 offenes Todo" : `${open} offene Todos`;
     const isFilterTab = this.type === "filter";
-    this.ui("list").hidden = this.ui("quickForm").hidden = isFilterTab;
+    const isDebtTab = this.type === "debts";
+    this.ui("list").hidden = this.ui("quickForm").hidden = isFilterTab || isDebtTab;
     this.ui("filterView").hidden = !isFilterTab;
+    this.ui("debtView").hidden = !isDebtTab;
     this.renderActiveFilter();
+    if (isDebtTab) { this.renderDebts(); return; }
     if (isFilterTab) { this.renderFilterView(); return; }
 
     const kind = this.type === "note" ? "Neue Notiz" : "Neues Todo";
@@ -746,10 +837,104 @@ class App {
     CalendarExporter.export(this.store.find(this.editId));
   }
 
+  /* ----- Schulden ----- */
+
+  /** Summen, nach Personen gruppierte offene Schulden und beglichene Einträge. */
+  renderDebts() {
+    const all = this.store.debts;
+    const open = all.filter(debt => !debt.settled);
+    const total = direction => open.filter(d => d.direction === direction).reduce((sum, d) => sum + d.cents, 0);
+    const receivable = total("owedToMe");
+    const payable = total("iOwe");
+    const balance = receivable - payable;
+
+    document.querySelector("h1").textContent = "Schulden";
+    this.ui("subtitle").textContent = balance === 0 ? "Ausgeglichen"
+      : balance > 0 ? `Saldo: +${formatEuro(balance)}` : `Saldo: −${formatEuro(-balance)}`;
+
+    const sum = (label, cents, css) => el("div", {},
+      el("small", { textContent: label }), el("strong", { className: css, textContent: formatEuro(cents) }));
+    const parts = [el("section", { className: "panel sums" },
+      sum("Ich bekomme", receivable, "in"), sum("Ich schulde", payable, "out"))];
+
+    // Offene Schulden je Person (Groß-/Kleinschreibung egal)
+    const groups = new Map();
+    for (const debt of open) {
+      const key = debt.person.trim().toLocaleLowerCase("de");
+      if (!groups.has(key)) groups.set(key, { name: debt.person.trim(), debts: [] });
+      groups.get(key).debts.push(debt);
+    }
+    const sorted = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "de"));
+    for (const group of sorted) {
+      const net = group.debts.reduce((t, d) => t + d.signedCents, 0);
+      const css = net > 0 ? "in" : net < 0 ? "out" : "muted";
+      parts.push(
+        el("div", { className: "person" }, el("span", { textContent: group.name }),
+          el("span", { className: css, textContent: (net > 0 ? "+" : net < 0 ? "−" : "") + formatEuro(Math.abs(net)) })),
+        ...group.debts.sort((a, b) => b.created - a.created).map(d => this.createDebtCard(d)));
+    }
+    if (!open.length) parts.push(el("div", { className: "empty", textContent: "Keine offenen Schulden" }));
+
+    const settled = all.filter(debt => debt.settled).sort((a, b) => b.created - a.created);
+    if (settled.length) {
+      parts.push(el("details", {}, el("summary", { textContent: `Beglichen (${settled.length})` }),
+        ...settled.map(d => this.createDebtCard(d))));
+    }
+    this.ui("debtContent").replaceChildren(...parts);
+  }
+
+  createDebtCard(debt) {
+    const mine = debt.direction === "owedToMe";
+    const checkbox = el("input", {
+      type: "checkbox", checked: debt.settled, ariaLabel: "Beglichen",
+      onchange: () => { debt.settled = checkbox.checked; this.store.save(); this.renderList(); }
+    });
+    const body = el("div", { className: "body", onclick: () => this.openDebt(debt) },
+      el("div", { className: "title", textContent: debt.reason || "Ohne Grund" }),
+      el("div", { className: "chips" },
+        el("span", { className: "chip", textContent: mine ? "Schuldet mir" : "Ich schulde" }),
+        el("span", { className: "chip", textContent: formatDate(debt.created).split(",")[0] })));
+    const amount = el("div", {
+      className: `amount ${mine ? "in" : "out"}`,
+      textContent: (mine ? "+" : "−") + formatEuro(debt.cents)
+    });
+    return el("div", { className: `card ${mine ? "owed" : "owe"}${debt.settled ? " done" : ""}` }, checkbox, body, amount);
+  }
+
+  /** Öffnet den Dialog für eine neue oder bestehende Schuld. */
+  openDebt(debt) {
+    this.editDebtId = debt?.id ?? null;
+    const data = debt ?? new Debt({ amount: "" });
+    for (const name of ["direction", "person", "amount", "reason"]) this.debtForm.elements[name].value = data[name];
+    // Vorschläge: bereits eingetragene Personen
+    const names = [...new Set(this.store.debts.map(d => d.person.trim()))].sort((a, b) => a.localeCompare(b, "de"));
+    this.ui("personList").replaceChildren(...names.map(name => new Option(name)));
+    this.ui("debtHeading").textContent = debt ? "Schuld bearbeiten" : "Neue Schuld";
+    this.ui("btnDebtDelete").hidden = !debt;
+    this.ui("debtDialog").showModal();
+  }
+
+  saveDebt() {
+    const values = Object.fromEntries(new FormData(this.debtForm));
+    const old = this.store.debts.find(d => d.id === this.editDebtId);
+    this.store.upsertDebt(new Debt({
+      ...old, ...values, person: values.person.trim(), reason: values.reason.trim(),
+      amount: Math.round(Number(values.amount) * 100) / 100
+    }));
+    this.renderList();
+  }
+
+  deleteDebt() {
+    if (!confirm("Eintrag wirklich löschen?")) return;
+    this.store.removeDebt(this.editDebtId);
+    this.ui("debtDialog").close();
+    this.renderList();
+  }
+
   /** Zeigt über den Listen an, wenn nach Priorität gefiltert wird. */
   renderActiveFilter() {
     const { priority } = this.filter;
-    const button = this.type !== "filter" && priority && el("button", {
+    const button = !["filter", "debts"].includes(this.type) && priority && el("button", {
       onclick: () => { this.filter.priority = 0; this.renderList(); }
     }, el("span", { textContent: "Priorität " + ["", "niedrig", "mittel", "hoch"][priority] }),
        el("span", { textContent: "Aufheben" }));
@@ -778,7 +963,7 @@ class App {
   select(field, id) {
     this.filter.categoryId = this.filter.projectId = "";
     if (field) this.filter[field] = id;
-    if (this.type === "filter") this.type = "todo";
+    if (["filter", "debts"].includes(this.type)) this.type = "todo";
     this.ui("drawer").close();
     this.renderList();
   }
