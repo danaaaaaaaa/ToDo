@@ -67,7 +67,6 @@
   .muted { color:var(--muted); }
   #syncBox p { margin:4px 0 8px; font-size:.9rem; }
   #syncBox input { width:100%; margin-bottom:8px; }
-  #syncBox .code { font-family:ui-monospace, monospace; font-size:1.05rem; letter-spacing:.04em; user-select:all; }
 
   /* Hinweis auf aktive Filter */
   #activeFilter { margin:12px 0 0; }
@@ -302,7 +301,7 @@ function el(tag, props = {}, ...children) {
 }
 
 /* Zugangsdaten für die Synchronisation zwischen Geräten (Firebase-Konsole: Projekteinstellungen,
-   Web-App). Ist apiKey leer, arbeitet die App nur lokal auf diesem Gerät. */
+   Web-App). Solange apiKey leer ist, arbeitet die App nur lokal auf diesem Gerät. */
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyD9D6AcwsmIpu703WupCsIVnRF9L7y2QgQ",
   authDomain: "haushaltsapp-69068.firebaseapp.com",
@@ -697,7 +696,7 @@ class CalendarExporter {
 
 /* ---------- Synchronisation ---------- */
 
-/** Anbindung an Firebase: anonyme Anmeldung, Daten in Firestore unter households/<Code>/todoItems. */
+/** Anbindung an Firebase: Anmeldung per E-Mail und Speicherung in Firestore (users/<id>/todoItems). */
 class FirebaseBackend {
   static SDK = "https://www.gstatic.com/firebasejs/10.14.1/";
 
@@ -718,20 +717,30 @@ class FirebaseBackend {
     this.db = firestore.getFirestore(instance);
   }
 
-  /** Meldet anonym an (ohne E-Mail), damit die Datenbank zugänglich ist. */
-  async connect() {
-    try { await this.ready; } catch { throw { code: "sdk" }; }
-    if (!this.session.currentUser) await this.auth.signInAnonymously(this.session);
+  async onUser(callback, onError) {
+    try { await this.ready; } catch { onError({ code: "sdk" }); return; }
+    this.auth.onAuthStateChanged(this.session, callback, onError);
   }
 
-  collection(code) {
-    return this.fs.collection(this.db, "households", code, "todoItems");
+  async signIn(email, password) {
+    await this.ready;
+    await this.auth.signInWithEmailAndPassword(this.session, email, password);
+  }
+
+  async signUp(email, password) {
+    await this.ready;
+    await this.auth.createUserWithEmailAndPassword(this.session, email, password);
+  }
+
+  signOut() {
+    return this.auth.signOut(this.session);
   }
 
   /** Meldet Änderungen am Server. Die erste Antwort vom Server ist mit initial=true markiert. */
-  subscribe(code, callback, onError) {
+  subscribe(user, callback, onError) {
+    const collection = this.fs.collection(this.db, "users", user.uid, "todoItems");
     let seenServer = false;
-    return this.fs.onSnapshot(this.collection(code), snapshot => {
+    return this.fs.onSnapshot(collection, snapshot => {
       const fromServer = !snapshot.metadata.fromCache;
       const initial = fromServer && !seenServer;
       seenServer ||= fromServer;
@@ -743,20 +752,22 @@ class FirebaseBackend {
     }, onError);
   }
 
-  write(code, key, payload) {
-    return this.fs.setDoc(this.fs.doc(this.collection(code), key.replace(":", "_")), payload);
+  write(user, key, payload) {
+    const ref = this.fs.doc(this.db, "users", user.uid, "todoItems", key.replace(":", "_"));
+    return this.fs.setDoc(ref, payload);
   }
 }
 
-/** Gleicht den lokalen Speicher mit dem Server ab. Je Eintrag gewinnt die neuere Änderung.
-    Geräte mit demselben Code teilen dieselben Einträge. */
+/** Gleicht den lokalen Speicher mit dem Server ab. Je Eintrag gewinnt die neuere Änderung. */
 class Sync {
-  static KEY = "notizenTodos.v1.code";
-  static ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // ohne leicht verwechselbare Zeichen
   static MESSAGES = {
     sdk: "Synchronisation nicht verfügbar. Bitte die Internetverbindung prüfen.",
     "permission-denied": "Zugriff verweigert. Bitte die Firestore-Regeln prüfen.",
-    "auth/operation-not-allowed": "Die anonyme Anmeldung ist in Firebase nicht aktiviert.",
+    "auth/invalid-credential": "E-Mail oder Passwort ist falsch.",
+    "auth/invalid-email": "Die E-Mail-Adresse ist ungültig.",
+    "auth/email-already-in-use": "Für diese E-Mail gibt es schon ein Konto. Bitte anmelden.",
+    "auth/weak-password": "Das Passwort braucht mindestens 6 Zeichen.",
+    "auth/too-many-requests": "Zu viele Versuche. Bitte später erneut versuchen.",
     "auth/network-request-failed": "Keine Verbindung zum Server."
   };
 
@@ -765,9 +776,10 @@ class Sync {
     this.backend = backend;
     this.onChange = onChange; // Oberfläche neu zeichnen
     this.onStatus = null;     // Anzeige der Synchronisation aktualisieren
-    this.code = localStorage.getItem(Sync.KEY);
-    this.live = false;        // true, sobald die Daten vom Server abgeglichen sind
-    this.error = "";
+    this.user = null;
+    this.state = backend ? "loading" : "off"; // off, loading, ready, error
+    this.message = "";
+    this.live = false; // true, sobald die Daten vom Server abgeglichen sind
     this.inFlight = new Set();
     this.unsubscribe = null;
     store.onSave = () => this.flush();
@@ -779,21 +791,6 @@ class Sync {
     return globalThis.SYNC_BACKEND ?? (FIREBASE_CONFIG.apiKey ? new FirebaseBackend(FIREBASE_CONFIG) : null);
   }
 
-  static generateCode() {
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    return Array.from(bytes, byte => Sync.ALPHABET[byte % Sync.ALPHABET.length]).join("");
-  }
-
-  /** Eingabe säubern: Großbuchstaben, ohne Leerzeichen und Bindestriche. */
-  static normalize(text) {
-    return text.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  }
-
-  /** Anzeige in Vierergruppen. */
-  static format(code) {
-    return code.match(/.{1,4}/g).join("-");
-  }
-
   static describe(error) {
     return Sync.MESSAGES[error?.code] ?? "Fehler: " + (error?.code || error?.message || "unbekannt");
   }
@@ -803,54 +800,40 @@ class Sync {
   }
 
   get statusText() {
-    if (this.error) return this.error;
+    if (this.state === "error") return this.message;
     if (!this.live) return "Verbinde …";
     return this.store.dirty.size ? "Änderungen werden übertragen …" : "Alles synchronisiert";
   }
 
-  /** Verbindet, falls dieses Gerät schon einen Code hat. */
   start() {
-    if (this.backend && this.code) this.connect();
+    if (!this.backend) return;
+    this.backend.onUser(user => this.handleUser(user), error => this.fail(error));
   }
 
-  /** Verbindet mit dem Code. Gibt eine Fehlermeldung zurück, wenn die Eingabe nicht passt. */
-  join(input) {
-    const code = Sync.normalize(input);
-    if (code.length < 12) return "Der Code ist zu kurz (mindestens 12 Zeichen).";
-    this.code = code;
-    localStorage.setItem(Sync.KEY, code);
-    this.connect();
-    return "";
+  /** Anmelden oder Konto erstellen. Gibt eine Fehlermeldung zurück, sonst einen leeren Text. */
+  async run(action, email, password) {
+    if (!email || !password) return "Bitte E-Mail und Passwort eingeben.";
+    try { await this.backend[action](email, password); return ""; }
+    catch (error) { return Sync.describe(error); }
   }
 
-  /** Trennt dieses Gerät. Die Einträge bleiben lokal erhalten. */
-  leave() {
-    this.disconnect();
-    this.code = null;
-    localStorage.removeItem(Sync.KEY);
-    this.error = "";
-    this.onStatus?.();
+  signOut() {
+    return this.backend.signOut();
   }
 
-  disconnect() {
+  handleUser(user) {
     this.unsubscribe?.();
     this.unsubscribe = null;
-    this.live = false;
     this.inFlight.clear();
-  }
-
-  async connect() {
-    this.disconnect();
-    this.error = "";
-    this.onStatus?.();
-    try {
-      await this.backend.connect();
-      if (!this.code) return; // währenddessen getrennt
-      this.unsubscribe = this.backend.subscribe(this.code,
+    this.live = false;
+    this.user = user;
+    this.state = "ready";
+    this.message = "";
+    if (user) {
+      this.unsubscribe = this.backend.subscribe(user,
         (docs, initial) => this.receive(docs, initial), error => this.fail(error));
-    } catch (error) {
-      this.fail(error);
     }
+    this.onStatus?.();
   }
 
   /** Verarbeitet Änderungen vom Server. */
@@ -865,20 +848,20 @@ class Sync {
       this.live = true;
     }
     store.persist();
-    this.error = "";
+    this.state = "ready";
     this.onChange();
     this.flush();
     this.onStatus?.();
   }
 
-  /** Überträgt alle lokalen Änderungen zum Server (erst nach dem ersten Abgleich, damit nichts Neueres überschrieben wird). */
+  /** Überträgt alle lokalen Änderungen zum Server (erst nach dem ersten Abgleich). */
   flush() {
-    if (!this.live) return;
+    if (!this.user || !this.live) return;
     for (const key of [...this.store.dirty]) {
       if (this.inFlight.has(key)) continue;
       const payload = this.store.payload(key);
       this.inFlight.add(key);
-      this.backend.write(this.code, key, payload).then(() => {
+      this.backend.write(this.user, key, payload).then(() => {
         this.inFlight.delete(key);
         // Nur als erledigt markieren, wenn sich der Eintrag währenddessen nicht erneut geändert hat
         if (this.store.timestamp(key) === payload.updatedAt) {
@@ -893,7 +876,8 @@ class Sync {
   }
 
   fail(error) {
-    this.error = Sync.describe(error);
+    this.state = "error";
+    this.message = Sync.describe(error);
     this.onStatus?.();
   }
 }
@@ -967,6 +951,7 @@ class App {
   constructor() {
     this.store = new Store();
     this.sync = new Sync(this.store, Sync.createBackend(), () => this.onRemoteChange());
+    this.syncEmail = "";
     this.ui = id => document.getElementById(id);
     this.form = this.ui("entryForm");
     this.editId = null;
@@ -1039,33 +1024,31 @@ class App {
   renderSync() {
     const box = this.ui("syncBox");
     const sync = this.sync;
-    const note = (text, css = "muted") => el("p", { className: css, textContent: text });
+    const note = text => el("p", { className: "muted", textContent: text });
 
     if (!sync.enabled) { box.replaceChildren(note("Nicht eingerichtet. Die Daten liegen nur auf diesem Gerät.")); return; }
-
-    if (sync.code) {
-      box.replaceChildren(
-        note("Code dieses Geräts (geheim halten, alle Geräte brauchen denselben):"),
-        note(Sync.format(sync.code), "code"),
-        note(sync.statusText, sync.error ? "out" : "muted"),
-        el("div", { className: "row" },
-          el("button", { textContent: "Code kopieren", onclick: () => navigator.clipboard?.writeText(Sync.format(sync.code)) }),
-          el("button", { className: "danger", textContent: "Trennen", onclick: () => {
-            if (confirm("Dieses Gerät trennen? Die Einträge bleiben hier erhalten.")) sync.leave();
-          } })));
+    if (sync.user) {
+      box.replaceChildren(note("Angemeldet als " + sync.user.email), note(sync.statusText),
+        el("div", { className: "row" }, el("button", { textContent: "Abmelden", onclick: () => sync.signOut() })));
       return;
     }
+    if (sync.state !== "ready") { box.replaceChildren(note(sync.state === "error" ? sync.message : "Verbinde …")); return; }
 
-    // Noch kein Code: neuen erzeugen oder vorhandenen eingeben
-    const input = el("input", { placeholder: "Code von einem anderen Gerät", ariaLabel: "Code",
-      autocomplete: "off", autocapitalize: "characters" });
+    // Abgemeldet: Formular zum Anmelden oder Konto erstellen
+    const email = el("input", { type: "email", placeholder: "E-Mail", ariaLabel: "E-Mail",
+      autocomplete: "email", value: this.syncEmail, oninput: () => { this.syncEmail = email.value; } });
+    const password = el("input", { type: "password", placeholder: "Passwort", ariaLabel: "Passwort",
+      autocomplete: "current-password" });
     const message = el("p", { className: "out" });
+    const submit = async action => { message.textContent = await sync.run(action, email.value.trim(), password.value); };
+
     box.replaceChildren(
-      note("Mit demselben Code zeigen alle Geräte dieselben Einträge."),
-      el("div", { className: "row" }, el("button", { className: "primary", textContent: "Neuen Code erzeugen",
-        onclick: () => sync.join(Sync.generateCode()) })),
-      el("form", { onsubmit: event => { event.preventDefault(); message.textContent = sync.join(input.value); } },
-        input, message, el("button", { textContent: "Mit Code verbinden" })));
+      note("Mit einem Konto zeigen alle Geräte dieselben Einträge."),
+      el("form", { onsubmit: event => { event.preventDefault(); submit("signIn"); } },
+        email, password, message,
+        el("div", { className: "row" },
+          el("button", { className: "primary", textContent: "Anmelden" }),
+          el("button", { type: "button", textContent: "Konto erstellen", onclick: () => submit("signUp") }))));
   }
 
   renderAll() {
