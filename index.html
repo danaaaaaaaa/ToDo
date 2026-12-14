@@ -65,6 +65,8 @@
   #debtView details { margin-top:20px; }
   #debtView details .card { opacity:.6; }
   .muted { color:var(--muted); }
+  #syncBox p { margin:4px 0 8px; font-size:.9rem; }
+  #syncBox input { width:100%; margin-bottom:8px; }
 
   /* Hinweis auf aktive Filter */
   #activeFilter { margin:12px 0 0; }
@@ -273,6 +275,8 @@
 <!-- Dialog: Kategorien, Projekte, Sicherung -->
 <dialog id="settingsDialog">
   <h2>Einstellungen</h2>
+  <h3>Synchronisation</h3>
+  <div id="syncBox"></div>
   <h3>Benachrichtigungen</h3>
   <button id="btnNotify">Erlauben</button>
   <h3>Datensicherung</h3>
@@ -295,6 +299,10 @@ function el(tag, props = {}, ...children) {
   node.append(...children.filter(Boolean));
   return node;
 }
+
+/* Zugangsdaten für die Synchronisation zwischen Geräten (Firebase-Konsole: Projekteinstellungen,
+   Web-App). Solange apiKey leer ist, arbeitet die App nur lokal auf diesem Gerät. */
+const FIREBASE_CONFIG = { apiKey: "", authDomain: "", projectId: "", appId: "" };
 
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
@@ -361,24 +369,43 @@ class Debt {
 /** Verwaltet alle Daten und speichert sie im Browser (localStorage). */
 class Store {
   static KEY = "notizenTodos.v1";
+  static META = "notizenTodos.v1.sync"; // Verwaltung der Synchronisation, getrennt von den Nutzdaten
+  static KINDS = ["entries", "categories", "projects", "debts"];
 
   constructor() {
     this.entries = [];
-    this.categories = [{ id: newId(), name: "Privat" }, { id: newId(), name: "Arbeit" }];
+    this.categories = [{ id: "cat-privat", name: "Privat" }, { id: "cat-arbeit", name: "Arbeit" }];
     this.projects = [];
     this.debts = [];
+    this.deleted = {};      // gelöschte Einträge: Schlüssel -> Zeitpunkt der Löschung
+    this.dirty = new Set(); // Schlüssel mit Änderungen, die noch nicht übertragen sind
+    this.fresh = false;     // neues Gerät, auf dem noch nichts verändert wurde
+    this.onSave = null;     // wird nach jedem Speichern aufgerufen (Synchronisation)
     this.load();
   }
 
   load() {
     const raw = localStorage.getItem(Store.KEY);
-    if (!raw) { this.save(); return; }
+    try {
+      const meta = JSON.parse(localStorage.getItem(Store.META) ?? "{}");
+      this.deleted = meta.deleted ?? {};
+      this.dirty = new Set(meta.dirty ?? []);
+      this.fresh = Boolean(meta.fresh);
+    } catch { /* Verwaltungsdaten sind ersetzbar */ }
+
+    if (!raw) {
+      this.fresh = true;
+      this.track();
+      this.persist();
+      return;
+    }
     try {
       this.apply(JSON.parse(raw));
     } catch {
       localStorage.setItem(Store.KEY + ".defekt", raw); // nichts verlieren
       alert("Die gespeicherten Daten konnten nicht gelesen werden.");
     }
+    this.track();
   }
 
   /** Übernimmt geladene oder importierte Daten. */
@@ -394,8 +421,139 @@ class Store {
     this.debts = (Array.isArray(data.debts) ? data.debts : []).map(item => new Debt(item));
   }
 
+  /** Nur die Nutzdaten (auch für den Export). */
   toJSON() {
     return { entries: this.entries, categories: this.categories, projects: this.projects, debts: this.debts };
+  }
+
+  /** Speichert und merkt sich, was sich geändert hat. */
+  save() {
+    this.stamp();
+    this.persist();
+    this.onSave?.();
+  }
+
+  /** Schreibt in den Browserspeicher, ohne Änderungen zu erfassen. */
+  persist() {
+    localStorage.setItem(Store.KEY, JSON.stringify(this));
+    localStorage.setItem(Store.META, JSON.stringify(
+      { deleted: this.deleted, dirty: [...this.dirty], fresh: this.fresh }));
+  }
+
+  /* ----- Änderungserkennung für die Synchronisation ----- */
+
+  static keyOf(kind, item) {
+    return `${kind}:${item.id}`;
+  }
+
+  /** Inhalt eines Eintrags ohne Zeitstempel, zum Erkennen von Änderungen. */
+  static fingerprint(item) {
+    return JSON.stringify(item, (name, value) => name === "updatedAt" ? undefined : value);
+  }
+
+  /** Merkt sich den aktuellen Stand als "bereits erfasst". */
+  track() {
+    const now = Date.now();
+    this.known = new Set();
+    this.fingerprints = new Map();
+    for (const kind of Store.KINDS) {
+      for (const item of this[kind]) {
+        item.updatedAt ??= item.created ?? now;
+        const key = Store.keyOf(kind, item);
+        this.known.add(key);
+        this.fingerprints.set(key, Store.fingerprint(item));
+      }
+    }
+  }
+
+  /** Vergleicht mit dem letzten Stand: Neues und Geändertes erhält einen Zeitstempel, Gelöschtes eine Markierung. */
+  stamp() {
+    const now = Date.now();
+    const present = new Set();
+    let changed = false;
+    for (const kind of Store.KINDS) {
+      for (const item of this[kind]) {
+        const key = Store.keyOf(kind, item);
+        present.add(key);
+        const print = Store.fingerprint(item);
+        if (this.fingerprints.get(key) === print) continue;
+        item.updatedAt = Math.max(now, (item.updatedAt ?? 0) + 1);
+        this.fingerprints.set(key, print);
+        delete this.deleted[key];
+        this.dirty.add(key);
+        changed = true;
+      }
+    }
+    for (const key of this.known) {
+      if (present.has(key)) continue;
+      this.deleted[key] = now;
+      this.fingerprints.delete(key);
+      this.dirty.add(key);
+      changed = true;
+    }
+    this.known = present;
+    if (changed) this.fresh = false;
+  }
+
+  /** Zeitpunkt der letzten Änderung (oder Löschung) eines Eintrags. */
+  timestamp(key) {
+    const [kind, id] = key.split(":");
+    return this[kind].find(item => item.id === id)?.updatedAt ?? this.deleted[key] ?? 0;
+  }
+
+  /** Das, was für einen Schlüssel an den Server gesendet wird. */
+  payload(key) {
+    const [kind, id] = key.split(":");
+    const item = this[kind].find(entry => entry.id === id);
+    return {
+      key, kind, id,
+      updatedAt: this.timestamp(key) || Date.now(),
+      deleted: !item,
+      data: item ? JSON.parse(JSON.stringify(item)) : null
+    };
+  }
+
+  /** Übernimmt einen Eintrag vom Server, wenn er neuer ist. Gibt true zurück, wenn sich lokal etwas geändert hat. */
+  mergeRemote(doc) {
+    const { key, kind, id } = doc;
+    if (!Store.KINDS.includes(kind)) return false;
+    const list = this[kind];
+    const index = list.findIndex(item => item.id === id);
+    const localTime = this.timestamp(key);
+
+    if (doc.updatedAt < localTime) { this.dirty.add(key); return false; } // lokal neuer: hochladen
+    if (doc.updatedAt === localTime) return false;
+
+    if (doc.deleted) {
+      if (index >= 0) list.splice(index, 1);
+      this.deleted[key] = doc.updatedAt;
+      this.known.delete(key);
+      this.fingerprints.delete(key);
+    } else {
+      const item = kind === "entries" ? new Entry(doc.data) : kind === "debts" ? new Debt(doc.data) : doc.data;
+      item.updatedAt = doc.updatedAt;
+      if (index >= 0) list[index] = item; else list.push(item);
+      delete this.deleted[key];
+      this.known.add(key);
+      this.fingerprints.set(key, Store.fingerprint(item));
+    }
+    this.dirty.delete(key);
+    return true;
+  }
+
+  /** Alles, was der Server nicht kennt, muss hochgeladen werden. */
+  markMissingDirty(remoteKeys) {
+    for (const key of [...this.known, ...Object.keys(this.deleted)]) {
+      if (!remoteKeys.has(key)) this.dirty.add(key);
+    }
+  }
+
+  /** Verwirft die lokalen Startdaten eines neuen Geräts, bevor die Daten vom Server kommen. */
+  clearLocal() {
+    for (const kind of Store.KINDS) this[kind] = [];
+    this.deleted = {};
+    this.dirty.clear();
+    this.track();
   }
 
   upsertDebt(debt) {
@@ -407,10 +565,6 @@ class Store {
   removeDebt(id) {
     this.debts = this.debts.filter(debt => debt.id !== id);
     this.save();
-  }
-
-  save() {
-    localStorage.setItem(Store.KEY, JSON.stringify(this));
   }
 
   find(id) {
@@ -535,6 +689,190 @@ class CalendarExporter {
   }
 }
 
+/* ---------- Synchronisation ---------- */
+
+/** Anbindung an Firebase: Anmeldung per E-Mail und Speicherung in Firestore (users/<id>/todoItems). */
+class FirebaseBackend {
+  static SDK = "https://www.gstatic.com/firebasejs/10.12.2/";
+
+  constructor(config) {
+    this.config = config;
+    this.ready = this.load();
+    this.ready.catch(() => {}); // Fehler werden bei der Nutzung gemeldet
+  }
+
+  /** Lädt die Firebase-Bibliotheken erst bei Bedarf. */
+  async load() {
+    const [app, auth, firestore] = await Promise.all(
+      ["app", "auth", "firestore"].map(name => import(`${FirebaseBackend.SDK}firebase-${name}.js`)));
+    const instance = app.initializeApp(this.config);
+    this.auth = auth;
+    this.fs = firestore;
+    this.session = auth.getAuth(instance);
+    this.db = firestore.getFirestore(instance);
+  }
+
+  async onUser(callback, onError) {
+    try { await this.ready; } catch { onError({ code: "sdk" }); return; }
+    this.auth.onAuthStateChanged(this.session, callback, onError);
+  }
+
+  async signIn(email, password) {
+    await this.ready;
+    await this.auth.signInWithEmailAndPassword(this.session, email, password);
+  }
+
+  async signUp(email, password) {
+    await this.ready;
+    await this.auth.createUserWithEmailAndPassword(this.session, email, password);
+  }
+
+  signOut() {
+    return this.auth.signOut(this.session);
+  }
+
+  /** Meldet Änderungen am Server. Die erste Antwort vom Server ist mit initial=true markiert. */
+  subscribe(user, callback, onError) {
+    const collection = this.fs.collection(this.db, "users", user.uid, "todoItems");
+    let seenServer = false;
+    return this.fs.onSnapshot(collection, snapshot => {
+      const fromServer = !snapshot.metadata.fromCache;
+      const initial = fromServer && !seenServer;
+      seenServer ||= fromServer;
+      // Eigene, noch unbestätigte Schreibvorgänge werden ignoriert
+      const docs = snapshot.docChanges()
+        .filter(change => change.type !== "removed" && !change.doc.metadata.hasPendingWrites)
+        .map(change => change.doc.data());
+      callback(docs, initial);
+    }, onError);
+  }
+
+  write(user, key, payload) {
+    const ref = this.fs.doc(this.db, "users", user.uid, "todoItems", key.replace(":", "_"));
+    return this.fs.setDoc(ref, payload);
+  }
+}
+
+/** Gleicht den lokalen Speicher mit dem Server ab. Je Eintrag gewinnt die neuere Änderung. */
+class Sync {
+  static MESSAGES = {
+    sdk: "Synchronisation nicht verfügbar. Bitte die Internetverbindung prüfen.",
+    "permission-denied": "Zugriff verweigert. Bitte die Firestore-Regeln prüfen.",
+    "auth/invalid-credential": "E-Mail oder Passwort ist falsch.",
+    "auth/invalid-email": "Die E-Mail-Adresse ist ungültig.",
+    "auth/email-already-in-use": "Für diese E-Mail gibt es schon ein Konto. Bitte anmelden.",
+    "auth/weak-password": "Das Passwort braucht mindestens 6 Zeichen.",
+    "auth/too-many-requests": "Zu viele Versuche. Bitte später erneut versuchen.",
+    "auth/network-request-failed": "Keine Verbindung zum Server."
+  };
+
+  constructor(store, backend, onChange) {
+    this.store = store;
+    this.backend = backend;
+    this.onChange = onChange; // Oberfläche neu zeichnen
+    this.onStatus = null;     // Anzeige der Synchronisation aktualisieren
+    this.user = null;
+    this.state = backend ? "loading" : "off"; // off, loading, ready, error
+    this.message = "";
+    this.inFlight = new Set();
+    this.unsubscribe = null;
+    store.onSave = () => this.flush();
+    addEventListener("online", () => this.flush());
+  }
+
+  /** Eigenes Backend (z. B. für Tests) oder Firebase, falls eingerichtet. */
+  static createBackend() {
+    return globalThis.SYNC_BACKEND ?? (FIREBASE_CONFIG.apiKey ? new FirebaseBackend(FIREBASE_CONFIG) : null);
+  }
+
+  static describe(error) {
+    return Sync.MESSAGES[error?.code] ?? "Fehler: " + (error?.code || error?.message || "unbekannt");
+  }
+
+  get enabled() {
+    return Boolean(this.backend);
+  }
+
+  get statusText() {
+    if (this.state === "error") return this.message;
+    return this.store.dirty.size ? "Änderungen werden übertragen …" : "Alles synchronisiert";
+  }
+
+  start() {
+    if (!this.backend) return;
+    this.backend.onUser(user => this.handleUser(user), error => this.fail(error));
+  }
+
+  /** Anmelden oder Konto erstellen. Gibt eine Fehlermeldung zurück, sonst einen leeren Text. */
+  async run(action, email, password) {
+    if (!email || !password) return "Bitte E-Mail und Passwort eingeben.";
+    try { await this.backend[action](email, password); return ""; }
+    catch (error) { return Sync.describe(error); }
+  }
+
+  signOut() {
+    return this.backend.signOut();
+  }
+
+  handleUser(user) {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    this.inFlight.clear();
+    this.user = user;
+    this.state = "ready";
+    this.message = "";
+    if (user) {
+      this.unsubscribe = this.backend.subscribe(user,
+        (docs, initial) => this.receive(docs, initial), error => this.fail(error));
+    }
+    this.onStatus?.();
+  }
+
+  /** Verarbeitet Änderungen vom Server. */
+  receive(docs, initial) {
+    const store = this.store;
+    // Neues Gerät: die Startdaten (Standardkategorien) verwerfen, die echten Daten kommen vom Server
+    if (initial && store.fresh && docs.length) store.clearLocal();
+    for (const doc of docs) store.mergeRemote(doc);
+    if (initial) {
+      store.markMissingDirty(new Set(docs.map(doc => doc.key)));
+      store.fresh = false;
+    }
+    store.persist();
+    this.state = "ready";
+    this.onChange();
+    this.flush();
+    this.onStatus?.();
+  }
+
+  /** Überträgt alle lokalen Änderungen zum Server. */
+  flush() {
+    if (!this.user) return;
+    for (const key of [...this.store.dirty]) {
+      if (this.inFlight.has(key)) continue;
+      const payload = this.store.payload(key);
+      this.inFlight.add(key);
+      this.backend.write(this.user, key, payload).then(() => {
+        this.inFlight.delete(key);
+        // Nur als erledigt markieren, wenn sich der Eintrag währenddessen nicht erneut geändert hat
+        if (this.store.timestamp(key) === payload.updatedAt) {
+          this.store.dirty.delete(key);
+          this.store.persist();
+        }
+        if (this.store.dirty.has(key)) this.flush();
+        this.onStatus?.();
+      }).catch(error => { this.inFlight.delete(key); this.fail(error); });
+    }
+    this.onStatus?.();
+  }
+
+  fail(error) {
+    this.state = "error";
+    this.message = Sync.describe(error);
+    this.onStatus?.();
+  }
+}
+
 /* ---------- Spracheingabe ---------- */
 
 /** Wandelt Gesprochenes in Text um und schreibt ihn in ein Eingabefeld. */
@@ -603,6 +941,8 @@ class Dictation {
 class App {
   constructor() {
     this.store = new Store();
+    this.sync = new Sync(this.store, Sync.createBackend(), () => this.onRemoteChange());
+    this.syncEmail = "";
     this.ui = id => document.getElementById(id);
     this.form = this.ui("entryForm");
     this.editId = null;
@@ -612,8 +952,11 @@ class App {
     this.type = "todo"; // aktiver Reiter: todo, note, done oder filter
     this.filter = App.noFilter();
     this.reminderService = new ReminderService(this.store, () => this.renderReminders());
+    this.sync.onStatus = () => this.renderSync();
     this.bindEvents();
     this.renderAll();
+    this.renderSync();
+    this.sync.start();
     this.reminderService.check();
   }
 
@@ -660,6 +1003,43 @@ class App {
       shareOrDownload("notizen-sicherung.json", JSON.stringify(this.store), "application/json");
     this.ui("btnImport").onclick = () => this.ui("importFile").click();
     this.ui("importFile").onchange = event => this.importData(event.target);
+  }
+
+  /** Änderungen von einem anderen Gerät sind angekommen. */
+  onRemoteChange() {
+    this.renderAll();
+    if (this.ui("drawer").open) this.renderDrawer();
+  }
+
+  /** Bereich Synchronisation in den Einstellungen. */
+  renderSync() {
+    const box = this.ui("syncBox");
+    const sync = this.sync;
+    const note = text => el("p", { className: "muted", textContent: text });
+
+    if (!sync.enabled) { box.replaceChildren(note("Nicht eingerichtet. Die Daten liegen nur auf diesem Gerät.")); return; }
+    if (sync.user) {
+      box.replaceChildren(note("Angemeldet als " + sync.user.email), note(sync.statusText),
+        el("div", { className: "row" }, el("button", { textContent: "Abmelden", onclick: () => sync.signOut() })));
+      return;
+    }
+    if (sync.state !== "ready") { box.replaceChildren(note(sync.state === "error" ? sync.message : "Verbinde …")); return; }
+
+    // Abgemeldet: Formular zum Anmelden oder Konto erstellen
+    const email = el("input", { type: "email", placeholder: "E-Mail", ariaLabel: "E-Mail",
+      autocomplete: "email", value: this.syncEmail, oninput: () => { this.syncEmail = email.value; } });
+    const password = el("input", { type: "password", placeholder: "Passwort", ariaLabel: "Passwort",
+      autocomplete: "current-password" });
+    const message = el("p", { className: "out" });
+    const submit = async action => { message.textContent = await sync.run(action, email.value.trim(), password.value); };
+
+    box.replaceChildren(
+      note("Mit einem Konto zeigen alle Geräte dieselben Einträge."),
+      el("form", { onsubmit: event => { event.preventDefault(); submit("signIn"); } },
+        email, password, message,
+        el("div", { className: "row" },
+          el("button", { className: "primary", textContent: "Anmelden" }),
+          el("button", { type: "button", textContent: "Konto erstellen", onclick: () => submit("signUp") }))));
   }
 
   renderAll() {

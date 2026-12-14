@@ -11,7 +11,10 @@ self.addEventListener("activate", event => event.waitUntil(self.clients.claim())
 
 // Zuerst aus dem Netz laden (Updates greifen sofort), ohne Netz aus dem Cache.
 self.addEventListener("fetch", event => {
-  if (event.request.method !== "GET") return;
+  const url = new URL(event.request.url);
+  // Verbindungen zu Firebase (Login, Datenbank) nicht abfangen; nur das SDK von gstatic wird zwischengespeichert
+  const known = url.origin === self.location.origin || url.hostname === "www.gstatic.com";
+  if (event.request.method !== "GET" || !known) return;
   event.respondWith(
     fetch(event.request).then(response => {
       if (response.ok) {
